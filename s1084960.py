@@ -7,6 +7,8 @@ from urllib.parse import urlparse
 
 
 class URLParser:
+    _suffix_cache = None  # Cache for (normal, wildcard, exception) sets
+
     @staticmethod
     def get_origin(url: str) -> Tuple[str, str, str]:
         parsed = urlparse(url)
@@ -29,7 +31,11 @@ class URLParser:
         if not hostname:
             return None
 
-        normal, wildcard, exception = URLParser._fetch_public_suffix_list()
+        # Fetch and cache the public suffix list on first use
+        if URLParser._suffix_cache is None:
+            URLParser._suffix_cache = URLParser._fetch_public_suffix_list()
+
+        normal, wildcard, exception = URLParser._suffix_cache
         public_suffix = URLParser._find_public_suffix(hostname, normal, wildcard, exception)
 
         if not public_suffix:
