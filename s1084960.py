@@ -1,22 +1,132 @@
 import json
 import sys
+import urllib.request
 from pathlib import Path
-from typing import Dict, Any, Set, Tuple
+from typing import Dict, Any, Tuple, List, Set, Optional
+from urllib.parse import urlparse
+
+
+class URLParser:
+    @staticmethod
+    def get_origin(url: str) -> Tuple[str, str, str]:
+        parsed = urlparse(url)
+        scheme = parsed.scheme or 'http'
+        host = parsed.netloc
+        port = parsed.port or ('443' if scheme == 'https' else '80')
+        return scheme, host, str(port)
+
+    @staticmethod
+    def format_origin(scheme: str, host: str, port: int) -> str:
+        default_port = (scheme == 'https' and port == 443) or (scheme == 'http' and port == 80)
+        if default_port:
+            return f"{scheme}://{host}"
+        return f"{scheme}://{host}:{port}"
+
+    @staticmethod
+    def get_etld_plus_one(url: str) -> Optional[str]:
+        parsed = urlparse(url)
+        hostname = parsed.netloc
+        if not hostname:
+            return None
+
+        normal, wildcard, exception = URLParser._fetch_public_suffix_list()
+        public_suffix = URLParser._find_public_suffix(hostname, normal, wildcard, exception)
+
+        if not public_suffix:
+            return None
+
+        parts = hostname.split('.')
+        suffix_parts = public_suffix.split('.')
+
+        if len(parts) <= len(suffix_parts):
+            return None  # The domain IS the public suffix (or shorter), can't register this
+
+        num_parts_in_etld_plus_one = len(suffix_parts) + 1
+        return '.'.join(parts[-num_parts_in_etld_plus_one:])
+
+    @staticmethod
+    def _fetch_public_suffix_list(url: str = "https://publicsuffix.org/list/public_suffix_list.dat") -> Tuple[
+        Set[str], Set[str], Set[str]]:
+        normal = set()
+        wildcard = set()
+        exception = set()
+
+        with urllib.request.urlopen(url) as response:
+            content = response.read().decode('utf-8')
+
+        for line in content.splitlines():
+            line = line.strip()
+
+            if not line or line.startswith('//'):
+                continue
+
+            if line.startswith('!'):  # Exception rule: !foo.bar
+                exception.add(line[1:])
+            elif line.startswith('*.'):  # Wildcard rule: *.foo.bar
+                wildcard.add(line[2:])
+            else:  # Normal rule: foo.bar
+                normal.add(line)
+
+        return normal, wildcard, exception
+
+    @staticmethod
+    def _find_public_suffix(domain: str, normal: Set[str], wildcard: Set[str], exception: Set[str]) -> Optional[str]:
+        parts = domain.lower().split('.')
+
+        if len(parts) < 1:
+            return None
+
+        for i in range(len(parts)):
+            suffix = '.'.join(parts[i:])
+
+            if suffix in exception:
+                # Exception rule matches
+                # The public suffix is the part after the exception
+                # e.g, if !city.kawasaki.jp matches, the suffix is kawasaki.jp
+                if i + 1 < len(parts):
+                    return '.'.join(parts[i + 1:])
+                else:  # Edge case: domain is exactly the exception rule
+                    return parts[-1]
+
+            if suffix in normal:
+                return suffix
+
+            # For wildcard *.example.com, we need to check if "example.com" is in wildcards
+            if i + 1 < len(parts):
+                parent_suffix = '.'.join(parts[i + 1:])
+                if parent_suffix in wildcard:
+                    # Wildcard matches, the suffix includes one more label
+                    # e.g., *.ck matches foo.ck, bar.ck, etc.
+                    return suffix
+
+        # No match found - default to rightmost label (standard TLD)
+        return parts[-1] if parts else None
+
 
 class HARAnalyzer:
     def __init__(self, har_path: str):
         self.har_path = har_path
+        self.url_parser = URLParser()
 
-        self.num_reqs = 0
-        self.num_responses = 0
-        self.num_redirections = 0
-        self.num_cross_origin_redirections = 0
-        self.num_requests_w_cookies = 0
-        self.num_responses_w_cookies = 0
-        self.third_party_domains: Set[str] = set()
-        self.potential_tracking_cookies: Set[Tuple[str, str, str]] = set()
-        self.third_party_entities: Set[str] = set()
-        self.non_get_request_origins: Set[str] = set()
+        self.num_reqs = 0  # Integer; number of requests.
+        self.num_responses = 0  # Integer; number of responses.
+        self.num_redirections = 0  # Integer; number of redirections.
+        self.num_cross_origin_redirections = 0  # Integer; number of redirections that redirect to a URL with a
+        # different eTLD+1 than the original URL (e.g. abc.com -> def.com)
+        self.num_requests_w_cookies = 0  # Integer; number of requests with a non-empty Cookie header
+        self.num_responses_w_cookies = 0  # Integer; number of responses with a non-empty Set-Cookie header
+        self.third_party_domains: List[str] = list()  # List[String]; list of distinct third-party domains (eTLD+1)
+        # contacted, excluding requests for which no response is captured.
+        self.potential_tracking_cookies: List[Tuple[str, str, str]] = list()  # List[Tuple]; list of distinct (cookie
+        # name, cookie value,request_domain) tuples of cookies with attribute SameSite=None. Process request Cookie
+        # and Set-Cookie headers to obtain this list (avoid using the already extracted cookies field of the HAR
+        # file). Use the registrable domain extracted from the request’s URL; not the cookie’s domain attribute.
+        self.third_party_entities: List[str] = list()  # List[String]; list of distinct entity (i.e.
+        # company/organization) displayName’s that own the contacted request URL domains (based on DuckDuckGo’s
+        # domain -> entity map). Ignore the domains that are not included in the entity map. Use the field.
+        self.non_get_request_origins: List[Tuple[str, str, str]] = list()  # List[Tuple]; list of distinct origins to
+        # which one or more requests with HTTP methods other than GET (e.g., POST, OPTIONS, ...) were observed. You
+        # can assume port number 443 for https connections, and port 80 for http connections.
 
         self.entries = []
 
@@ -38,8 +148,36 @@ class HARAnalyzer:
         if status > 0:
             self.num_responses += 1
 
-        if 300 <= status < 400:  # Redirection status codes
+        self._analyze_redirections(request_url, response, status)
+        self._analyze_request_cookies(request)
+        self._analyze_response_cookies(response)
+        self._analyze_third_party_domains(request_url, response)
+
+    def _analyze_redirections(self, request_url: str, response: Dict[str, Any], status: int):
+        if 300 <= status < 400:
             self.num_redirections += 1
+
+        # TODO: Implement cross-origin redirection check
+
+    def _analyze_request_cookies(self, request: Dict[str, Any]):
+        headers = request.get('headers', [])
+        for header in headers:
+            if header.get('name', '').lower() == 'cookie' and header.get('value', ''):
+                self.num_requests_w_cookies += 1
+                break
+
+    def _analyze_response_cookies(self, response: Dict[str, Any]):
+        headers = response.get('headers', [])
+        for header in headers:
+            if header.get('name', '').lower() == 'set-cookie' and header.get('value', ''):
+                self.num_responses_w_cookies += 1
+                break
+
+    def _analyze_third_party_domains(self, request_url: str, response: Dict[str, Any]):
+        request_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
+        if not request_etld_plus_one:
+            return
+        print(f"Request eTLD+1: {request_etld_plus_one}")
 
     def analyze(self) -> Dict[str, Any]:
         self.load_har()
