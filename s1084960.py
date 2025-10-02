@@ -267,11 +267,8 @@ class HARAnalyzer:
                     parsed_cookies = CookieParser.parse_set_cookie_header(cookie_value)
                     for name, value, attributes in parsed_cookies:
                         if attributes.get('samesite', '').lower() == 'none':
+                            # Mark this cookie as a SameSite=None cookie for this domain
                             self.samesite_none_cookies[(name, request_etld_plus_one)] = True
-                            cookie_tuple = (name, value, request_etld_plus_one)
-                            if cookie_tuple not in self.seen_tracking_cookies:
-                                self.seen_tracking_cookies.add(cookie_tuple)
-                                self.potential_tracking_cookies.append(cookie_tuple)
 
     def _second_pass_analyze(self, entry: Dict[str, Any]):
         request = entry.get('request', {})
@@ -323,6 +320,7 @@ class HARAnalyzer:
                     parsed_cookies = CookieParser.parse_request_cookie_header(cookie_value)
 
                     for name, value in parsed_cookies:
+                        # Check if this cookie is a SameSite=None cookie for this domain
                         if (name, request_etld_plus_one) in self.samesite_none_cookies:
                             cookie_tuple = (name, value, request_etld_plus_one)
                             if cookie_tuple not in self.seen_tracking_cookies:
