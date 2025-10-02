@@ -374,25 +374,24 @@ class HARReportGenerator:
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("Usage: python s1084960.py <har_file>")
+    if len(sys.argv) == 1:
+        har_files = list(Path('.').glob('*.har'))
+    elif len(sys.argv) == 3:
+        har_files = [Path(sys.argv[1]), Path(sys.argv[2])]
+    else:
+        print("Usage: python s1084960.py [HAR_1_PATH HAR_2_PATH]")
         sys.exit(1)
 
-    har_path = sys.argv[1]
+    results = []
+    for har_path in har_files:
+        analyzer = HARAnalyzer(str(har_path))
+        result = analyzer.analyze()
+        results.append(result)
 
-    if not Path(har_path).exists():
-        print(f"Error: HAR file not found: {har_path}")
-        sys.exit(1)
-
-    analyzer = HARAnalyzer(har_path)
-    results = analyzer.analyze()
-
-    har_file = Path(har_path)
-    json_path = str(har_file.with_suffix('.json'))
-
-    report_generator = HARReportGenerator(results)
-    report_generator.write_json(json_path)
-    report_generator.print_summary()
+        json_path = har_path.with_suffix('.json')
+        report_generator = HARReportGenerator(result)
+        report_generator.write_json(str(json_path))
+        report_generator.print_summary()
 
 
 if __name__ == '__main__':
