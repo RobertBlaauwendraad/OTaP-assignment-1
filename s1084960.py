@@ -2,8 +2,11 @@ import json
 import sys
 import urllib.request
 from pathlib import Path
-from typing import Dict, Any, Tuple, List, Set, Optional
+from tld import get_fld
+from typing import Dict, Any, Tuple, List, Set, Optional, Final
 from urllib.parse import urlparse
+
+ENTITY_MAP_PATH: Final[str] = "domain_map.json"
 
 
 class URLParser:
@@ -26,6 +29,10 @@ class URLParser:
 
     @staticmethod
     def get_etld_plus_one(url: str) -> Optional[str]:
+        return get_fld(url, fix_protocol=True, fail_silently=True)
+
+        # Only until after implementing get_etld_plus_one I saw that we were allowed to use the tld package and that the code should work offline. The code below is the original implementation.
+
         parsed = urlparse(url)
         hostname = parsed.netloc
         if not hostname:
@@ -109,10 +116,28 @@ class URLParser:
         return parts[-1] if parts else None
 
 
+class EntityMapper:
+    def __init__(self):
+        self.entity_map: Dict[str, str] = {}
+        self._load_entity_map()
+
+    def _load_entity_map(self):
+        if not Path(ENTITY_MAP_PATH).exists():
+            print(f"Warning: Entity map file not found: {ENTITY_MAP_PATH}")
+            return
+
+        with open(ENTITY_MAP_PATH, 'r', encoding='utf-8') as file:
+            self.entity_map = json.load(file)
+
+    def get_entity(self, domain: str) -> Optional[Dict[str, Any]]:
+        return self.entity_map.get(domain.lower(), None)
+
+
 class HARAnalyzer:
     def __init__(self, har_path: str):
         self.har_path = har_path
         self.url_parser = URLParser()
+        self.entity_mapper = EntityMapper()
 
         self.num_reqs = 0  # Integer; number of requests.
         self.num_responses = 0  # Integer; number of responses.
@@ -134,6 +159,7 @@ class HARAnalyzer:
         # which one or more requests with HTTP methods other than GET (e.g., POST, OPTIONS, ...) were observed. You
         # can assume port number 443 for https connections, and port 80 for http connections.
 
+        self.first_party_etld_plus_one = None
         self.entries = []
 
     def load_har(self):
@@ -142,16 +168,22 @@ class HARAnalyzer:
 
         self.entries = har_data.get('log', {}).get('entries', [])
 
+        # We assume the first entry's URL is first-party
+        if self.entries:
+            first_url = self.entries[0].get('request', {}).get('url', '')
+            if first_url:
+                self.first_party_etld_plus_one = self.url_parser.get_etld_plus_one(first_url)
+
     def analyze_entry(self, entry: Dict[str, Any]):
         request = entry.get('request', {})
         request_url = request.get('url', '')
         request_method = request.get('method', '')
-        self.num_reqs += 1
-
         response = entry.get('response', {})
         status = response.get('status', 0)
 
-        if status > 0:
+        self.num_reqs += 1
+
+        if self._is_valid_response(response):
             self.num_responses += 1
 
         self._analyze_redirections(request_url, response, status)
@@ -159,11 +191,27 @@ class HARAnalyzer:
         self._analyze_response_cookies(response)
         self._analyze_third_party_domains(request_url, response)
 
+    @staticmethod
+    def _is_valid_response(response: Dict[str, Any]) -> bool:
+        status = response.get('status', 0)
+        headers = response.get('headers', [])
+        content = response.get('content', {})
+
+        return status > 0 or len(headers) > 0 or bool(content.get('size', 0))
+
     def _analyze_redirections(self, request_url: str, response: Dict[str, Any], status: int):
         if 300 <= status < 400:
             self.num_redirections += 1
 
-        # TODO: Implement cross-origin redirection check
+            original_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
+            location_header = next((header for header in response.get('headers', [])
+                                    if header.get('name', '').lower() == 'location'), None)
+            if location_header:
+                redirect_url = location_header.get('value', '')
+                redirect_etld_plus_one = self.url_parser.get_etld_plus_one(redirect_url)
+
+                if original_etld_plus_one and redirect_etld_plus_one and original_etld_plus_one != redirect_etld_plus_one:
+                    self.num_cross_origin_redirections += 1
 
     def _analyze_request_cookies(self, request: Dict[str, Any]):
         headers = request.get('headers', [])
@@ -174,16 +222,31 @@ class HARAnalyzer:
 
     def _analyze_response_cookies(self, response: Dict[str, Any]):
         headers = response.get('headers', [])
+        has_set_cookie = False
+
         for header in headers:
-            if header.get('name', '').lower() == 'set-cookie' and header.get('value', ''):
-                self.num_responses_w_cookies += 1
-                break
+            if header.get('name', '').lower() == 'set-cookie':
+                cookie_value = header.get('value', '')
+                if cookie_value:
+                    has_set_cookie = True
+                    print(cookie_value)
+
+        if has_set_cookie:
+            self.num_responses_w_cookies += 1
 
     def _analyze_third_party_domains(self, request_url: str, response: Dict[str, Any]):
         request_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
         if not request_etld_plus_one:
             return
-        print(f"Request eTLD+1: {request_etld_plus_one}")
+
+        if self.first_party_etld_plus_one and request_etld_plus_one != self.first_party_etld_plus_one:
+            if request_etld_plus_one not in self.third_party_domains:
+                self.third_party_domains.append(request_etld_plus_one)
+
+                entity = self.entity_mapper.get_entity(request_etld_plus_one)
+                entity_display_name = entity.get('displayName', '') if entity else None
+                if entity_display_name and entity_display_name not in self.third_party_entities:
+                    self.third_party_entities.append(entity_display_name)
 
     def analyze(self) -> Dict[str, Any]:
         self.load_har()
@@ -201,10 +264,10 @@ class HARAnalyzer:
             "num_cross_origin_redirections": self.num_cross_origin_redirections,
             "num_requests_w_cookies": self.num_requests_w_cookies,
             "num_responses_w_cookies": self.num_responses_w_cookies,
-            "third_party_domains": sorted(list(self.third_party_domains)),
-            "potential_tracking_cookies": sorted(list(self.potential_tracking_cookies)),
-            "third_party_entities": sorted(list(self.third_party_entities)),
-            "non_get_request_origins": sorted(list(self.non_get_request_origins)),
+            "third_party_domains": list(self.third_party_domains),
+            "potential_tracking_cookies": list(self.potential_tracking_cookies),
+            "third_party_entities": list(self.third_party_entities),
+            "non_get_request_origins": list(self.non_get_request_origins),
         }
 
 
@@ -224,10 +287,10 @@ class HARReportGenerator:
         print(f"  Cross-origin redirections: {self.results['num_cross_origin_redirections']}")
         print(f"  Requests with cookies: {self.results['num_requests_w_cookies']}")
         print(f"  Responses with cookies: {self.results['num_responses_w_cookies']}")
-        print(f"  Third-party domains: {len(self.results['third_party_domains'])}")
-        print(f"  Potential tracking cookies: {len(self.results['potential_tracking_cookies'])}")
-        print(f"  Third-party entities: {len(self.results['third_party_entities'])}")
-        print(f"  Non-GET request origins: {len(self.results['non_get_request_origins'])}")
+        print(f"  Third-party domains: {self.results['third_party_domains']}")
+        print(f"  Potential tracking cookies: {self.results['potential_tracking_cookies']}")
+        print(f"  Third-party entities: {self.results['third_party_entities']}")
+        print(f"  Non-GET request origins: {self.results['non_get_request_origins']}")
 
 
 def main():
