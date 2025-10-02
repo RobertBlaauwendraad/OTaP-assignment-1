@@ -4,7 +4,7 @@ import urllib.request
 from pathlib import Path
 from tld import get_fld
 from typing import Dict, Any, Tuple, List, Set, Optional, Final
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 ENTITY_MAP_PATH: Final[str] = "domain_map.json"
 
@@ -234,7 +234,8 @@ class HARAnalyzer:
         self._analyze_redirections(request_url, response, status)
         self._analyze_request_cookies(request, request_url)
         self._analyze_response_cookies(response, request_url)
-        self._analyze_third_party(request_url)
+        if self._is_valid_response(response):
+            self._analyze_third_party(request_url)
         self._analyze_non_get_origins(request_url, request_method)
 
     @staticmethod
@@ -254,6 +255,10 @@ class HARAnalyzer:
                                     if header.get('name', '').lower() == 'location'), None)
             if location_header:
                 redirect_url = location_header.get('value', '')
+
+                if not redirect_url.startswith(('http://', 'https://')):  # Handle relative URLs
+                    redirect_url = urljoin(request_url, redirect_url)
+
                 redirect_etld_plus_one = self.url_parser.get_etld_plus_one(redirect_url)
 
                 if original_etld_plus_one and redirect_etld_plus_one and original_etld_plus_one != redirect_etld_plus_one:
@@ -373,6 +378,31 @@ class HARReportGenerator:
         print(f"  Non-GET request origins: {self.results['non_get_request_origins']}")
 
 
+def combine_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if len(results) < 2:
+        return {
+            "common_third_party_domains": [],
+            "common_third_party_entities": [],
+            "common_cookies": []
+        }
+
+    # Convert lists to sets for intersection
+    third_party_domains_sets = [set(result['third_party_domains']) for result in results]
+    third_party_entities_sets = [set(result['third_party_entities']) for result in results]
+    cookies_sets = [set(result['potential_tracking_cookies']) for result in results]
+
+    # Find intersections
+    common_domains = set.intersection(*third_party_domains_sets)
+    common_entities = set.intersection(*third_party_entities_sets)
+    common_cookies = set.intersection(*cookies_sets)
+
+    return {
+        "common_third_party_domains": sorted(list(common_domains)),
+        "common_third_party_entities": sorted(list(common_entities)),
+        "common_cookies": sorted(list(common_cookies))
+    }
+
+
 def main():
     if len(sys.argv) == 1:
         har_files = list(Path('.').glob('*.har'))
@@ -392,6 +422,11 @@ def main():
         report_generator = HARReportGenerator(result)
         report_generator.write_json(str(json_path))
         report_generator.print_summary()
+
+    if len(results) >= 2:
+        combined = combine_results(results)
+        with open('combined.json', 'w', encoding='utf-8') as file:
+            json.dump(combined, file, indent=2, ensure_ascii=False)
 
 
 if __name__ == '__main__':
