@@ -205,139 +205,22 @@ class HARAnalyzer:
 
         self.first_party_etld_plus_one = None
         self.entries = []
-        self.samesite_none_cookies = {}
-
-    def load_har(self):
-        with open(self.har_path, 'r', encoding='utf-8') as file:
-            har_data = json.load(file)
-
-        self.entries = har_data.get('log', {}).get('entries', [])
-
-        # We assume the first entry's URL is first-party
-        if self.entries:
-            first_url = self.entries[0].get('request', {}).get('url', '')
-            if first_url:
-                self.first_party_etld_plus_one = self.url_parser.get_etld_plus_one(first_url)
-
-    def analyze_entry(self, entry: Dict[str, Any]):
-        request = entry.get('request', {})
-        request_url = request.get('url', '')
-        request_method = request.get('method', '')
-        response = entry.get('response', {})
-        status = response.get('status', 0)
-
-        self.num_reqs += 1
-
-        if self._is_valid_response(response):
-            self.num_responses += 1
-
-        self._analyze_redirections(request_url, response, status)
-        self._analyze_request_cookies(request, request_url)
-        self._analyze_response_cookies(response, request_url)
-        if self._is_valid_response(response):
-            self._analyze_third_party(request_url)
-        self._analyze_non_get_origins(request_url, request_method)
-
-    @staticmethod
-    def _is_valid_response(response: Dict[str, Any]) -> bool:
-        status = response.get('status', 0)
-        headers = response.get('headers', [])
-        content = response.get('content', {})
-
-        return status > 0 or len(headers) > 0 or bool(content.get('size', 0))
-
-    def _analyze_redirections(self, request_url: str, response: Dict[str, Any], status: int):
-        if 300 <= status < 400:
-            self.num_redirections += 1
-
-            original_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
-            location_header = next((header for header in response.get('headers', [])
-                                    if header.get('name', '').lower() == 'location'), None)
-            if location_header:
-                redirect_url = location_header.get('value', '')
-
-                if not redirect_url.startswith(('http://', 'https://')):  # Handle relative URLs
-                    redirect_url = urljoin(request_url, redirect_url)
-
-                redirect_etld_plus_one = self.url_parser.get_etld_plus_one(redirect_url)
-
-                if original_etld_plus_one and redirect_etld_plus_one and original_etld_plus_one != redirect_etld_plus_one:
-                    self.num_cross_origin_redirections += 1
-
-    def _analyze_request_cookies(self, request: Dict[str, Any], request_url: str):
-        headers = request.get('headers', [])
-        has_cookies = False
-        request_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
-
-        for header in headers:
-            if header.get('name', '').lower() == 'cookie':
-                cookie_value = header.get('value', '')
-                if cookie_value:
-                    has_cookies = True
-                    parsed_cookies = CookieParser.parse_request_cookie_header(cookie_value)
-
-                    for name, value in parsed_cookies:
-                        cookie_key = f"{name}:{request_etld_plus_one}"
-                        if cookie_key in self.samesite_none_cookies:
-                            cookie_tuple = (name, value, request_etld_plus_one)
-                            if cookie_tuple not in self.potential_tracking_cookies:
-                                self.potential_tracking_cookies.append(cookie_tuple)
-
-        if has_cookies:
-            self.num_requests_w_cookies += 1
-
-    def _analyze_response_cookies(self, response: Dict[str, Any], request_url: str):
-        headers = response.get('headers', [])
-        has_set_cookie = False
-        request_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
-
-        for header in headers:
-            if header.get('name', '').lower() == 'set-cookie':
-                cookie_value = header.get('value', '')
-                if cookie_value:
-                    has_set_cookie = True
-                    parsed_cookies = CookieParser.parse_set_cookie_header(cookie_value)
-
-                    for name, value, attributes in parsed_cookies:
-                        same_site = attributes.get('samesite', '').lower()
-                        if same_site == 'none':
-                            cookie_key = f"{name}:{request_etld_plus_one}"
-                            self.samesite_none_cookies[cookie_key] = True
-
-                            cookie_tuple = (name, value, request_etld_plus_one)
-                            if cookie_tuple not in self.potential_tracking_cookies:
-                                self.potential_tracking_cookies.append(cookie_tuple)
-
-        if has_set_cookie:
-            self.num_responses_w_cookies += 1
-
-    def _analyze_third_party(self, request_url: str):
-        request_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
-        if not request_etld_plus_one:
-            return
-
-        if self.first_party_etld_plus_one and request_etld_plus_one != self.first_party_etld_plus_one:
-            if request_etld_plus_one not in self.third_party_domains:
-                self.third_party_domains.append(request_etld_plus_one)
-
-                entity = self.entity_mapper.get_entity(request_etld_plus_one)
-                entity_display_name = entity.get('displayName', '') if entity else None
-                if entity_display_name and entity_display_name not in self.third_party_entities:
-                    self.third_party_entities.append(entity_display_name)
-
-    def _analyze_non_get_origins(self, request_url: str, request_method: str):
-        if request_method and request_method.upper() != 'GET':
-            scheme, host, port = self.url_parser.get_origin(request_url)
-            if host:
-                origin = (scheme, host, port)
-                if origin not in self.non_get_request_origins:
-                    self.non_get_request_origins.append(origin)
+        # Track SameSite=None cookies: key = (name, domain), value = True
+        self.samesite_none_cookies: Dict[Tuple[str, str], bool] = {}
+        # Track all potential tracking cookies found, for deduplication
+        self.seen_tracking_cookies: Set[Tuple[str, str, str]] = set()  # Track all p
 
     def analyze(self) -> Dict[str, Any]:
-        self.load_har()
+        self._load_har()
 
+        # Two-pass approach for proper cookie tracking
+        # First pass: identify all SameSite=None cookies from Set-Cookie headers
         for entry in self.entries:
-            self.analyze_entry(entry)
+            self._first_pass_collect_samesite_none_cookies(entry)
+
+        # Second pass: analyze everything including tracking cookies
+        for entry in self.entries:
+            self._second_pass_analyze(entry)
 
         return self.get_results()
 
@@ -354,6 +237,145 @@ class HARAnalyzer:
             "third_party_entities": list(self.third_party_entities),
             "non_get_request_origins": list(self.non_get_request_origins),
         }
+
+    def _load_har(self):
+        with open(self.har_path, 'r', encoding='utf-8') as file:
+            har_data = json.load(file)
+
+        self.entries = har_data.get('log', {}).get('entries', [])
+
+        # We assume the first entry's URL is first-party
+        if self.entries:
+            first_url = self.entries[0].get('request', {}).get('url', '')
+            if first_url:
+                self.first_party_etld_plus_one = self.url_parser.get_etld_plus_one(first_url)
+
+    def _first_pass_collect_samesite_none_cookies(self, entry: Dict[str, Any]):
+        request = entry.get('request', {})
+        request_url = request.get('url', '')
+        response = entry.get('response', {})
+        request_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
+
+        if not request_etld_plus_one:
+            return
+
+        headers = response.get('headers', [])
+        for header in headers:
+            if header.get('name', '').lower() == 'set-cookie':
+                cookie_value = header.get('value', '')
+                if cookie_value:
+                    parsed_cookies = CookieParser.parse_set_cookie_header(cookie_value)
+                    for name, value, attributes in parsed_cookies:
+                        if attributes.get('samesite', '').lower() == 'none':
+                            self.samesite_none_cookies[(name, request_etld_plus_one)] = True
+                            cookie_tuple = (name, value, request_etld_plus_one)
+                            if cookie_tuple not in self.seen_tracking_cookies:
+                                self.seen_tracking_cookies.add(cookie_tuple)
+                                self.potential_tracking_cookies.append(cookie_tuple)
+
+    def _second_pass_analyze(self, entry: Dict[str, Any]):
+        request = entry.get('request', {})
+        request_url = request.get('url', '')
+        request_method = request.get('method', '')
+        response = entry.get('response', {})
+        status = response.get('status', 0)
+
+        self.num_reqs += 1
+
+        if self._is_valid_response(response):
+            self.num_responses += 1
+            self._analyze_third_party(request_url)
+
+        self._analyze_redirections(request_url, response, status)
+        self._analyze_request_cookies(request, request_url)
+        self._analyze_response_cookies(response)
+        self._analyze_non_get_origins(request_url, request_method)
+
+    def _analyze_redirections(self, request_url: str, response: Dict[str, Any], status: int):
+        if 300 <= status < 400:
+            self.num_redirections += 1
+
+            original_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
+            location_header = next((header for header in response.get('headers', [])
+                                    if header.get('name', '').lower() == 'location'), None)
+            if location_header:
+                redirect_url = location_header.get('value', '')
+                if not redirect_url.startswith(('http://', 'https://')):  # Handle relative URLs
+                    redirect_url = urljoin(request_url, redirect_url)
+
+                redirect_etld_plus_one = self.url_parser.get_etld_plus_one(redirect_url)
+                if original_etld_plus_one and redirect_etld_plus_one and original_etld_plus_one != redirect_etld_plus_one:
+                    self.num_cross_origin_redirections += 1
+
+    def _analyze_request_cookies(self, request: Dict[str, Any], request_url: str):
+        headers = request.get('headers', [])
+        has_cookies = False
+        request_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
+
+        if not request_etld_plus_one:
+            return
+
+        for header in headers:
+            if header.get('name', '').lower() == 'cookie':
+                cookie_value = header.get('value', '')
+                if cookie_value:
+                    has_cookies = True
+                    parsed_cookies = CookieParser.parse_request_cookie_header(cookie_value)
+
+                    for name, value in parsed_cookies:
+                        if (name, request_etld_plus_one) in self.samesite_none_cookies:
+                            cookie_tuple = (name, value, request_etld_plus_one)
+                            if cookie_tuple not in self.seen_tracking_cookies:
+                                self.seen_tracking_cookies.add(cookie_tuple)
+                                self.potential_tracking_cookies.append(cookie_tuple)
+
+        if has_cookies:
+            self.num_requests_w_cookies += 1
+
+    def _analyze_response_cookies(self, response: Dict[str, Any]):
+        headers = response.get('headers', [])
+        has_set_cookie = False
+
+        for header in headers:
+            if header.get('name', '').lower() == 'set-cookie':
+                cookie_value = header.get('value', '')
+                if cookie_value:
+                    has_set_cookie = True
+                    break
+
+        if has_set_cookie:
+            self.num_responses_w_cookies += 1
+
+    def _analyze_third_party(self, request_url: str):
+        request_etld_plus_one = self.url_parser.get_etld_plus_one(request_url)
+        if not request_etld_plus_one:
+            return
+
+        if self.first_party_etld_plus_one and request_etld_plus_one != self.first_party_etld_plus_one:
+            if request_etld_plus_one not in self.third_party_domains:
+                self.third_party_domains.append(request_etld_plus_one)
+
+                entity = self.entity_mapper.get_entity(request_etld_plus_one)
+                if entity:
+                    display_name = entity.get('displayName', '')
+                    if display_name and display_name not in self.third_party_entities:
+                        self.third_party_entities.append(display_name)
+
+    def _analyze_non_get_origins(self, request_url: str, request_method: str):
+        if request_method and request_method.upper() != 'GET':
+            scheme, host, port = self.url_parser.get_origin(request_url)
+            if host:
+                origin = (scheme, host, port)
+                if origin not in self.non_get_request_origins:
+                    self.non_get_request_origins.append(origin)
+
+    @staticmethod
+    def _is_valid_response(response: Dict[str, Any]) -> bool:
+        status = response.get('status', 0)
+        headers = response.get('headers', [])
+        content = response.get('content', {})
+
+        return status > 0 or len(headers) > 0 or bool(content.get('size', 0))
 
 
 class HARReportGenerator:
@@ -386,12 +408,10 @@ def combine_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
             "common_cookies": []
         }
 
-    # Convert lists to sets for intersection
     third_party_domains_sets = [set(result['third_party_domains']) for result in results]
     third_party_entities_sets = [set(result['third_party_entities']) for result in results]
     cookies_sets = [set(result['potential_tracking_cookies']) for result in results]
 
-    # Find intersections
     common_domains = set.intersection(*third_party_domains_sets)
     common_entities = set.intersection(*third_party_entities_sets)
     common_cookies = set.intersection(*cookies_sets)
